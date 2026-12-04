@@ -25,10 +25,15 @@ python3 scripts/skyvern_quick_signup.py --provider cftemp --domain imhansiy.com 
 | :--- | :--- | :--- |
 | 2026-12-04 18:49 | 探测网关 `/v1/browser_sessions`、`/v1/runs` | 200，网关可用（`server.007666.xyz/api/proxy/skyvern`） |
 | 2026-12-04 18:52 | 跑探针 → 建会话 | `HTTP 402 Payment Required`（上游额度/账单） |
-| 2026-12-04 18:55 | 复探（organizations / credits / browser_sessions / run/tasks） | `503 SKYVERN_TOKEN_POOL_EMPTY`：网关没有可用于新请求的 token，「请检查账户状态或等待冷却结束」 |
+| 2026-12-04 18:55 | 复探（organizations / credits / browser_sessions / run/tasks） | `503 SKYVERN_TOKEN_POOL_EMPTY`；`GET /v1/runs` 仍 200 |
+| 2026-12-04 18:56 | 轮询中偶然一次 `GET /v1/browser_sessions` | 200 `[]`（池间歇性有 token） |
+| 2026-12-04 19:02–19:12 | 带退避重试的探针（`POST /v1/browser_sessions`，14 次 × 20s） | 全部失败：503 为主、夹 402；一次会话都没建成，因此**没有跑到功能流程** |
+| 2026-12-04 19:12 | 收尾复探 | `GET /v1/runs` 200；`POST /v1/run/tasks` 503 `SKYVERN_TOKEN_POOL_EMPTY` |
 
-**结论：当前无法执行 Skyvern 对照实验**——不是脚本问题，是 Skyvern 代理网关侧
-没有可用 token/额度。恢复后同一条命令即可复跑，判定逻辑已写在脚本里。
+**结论：当前无法执行 Skyvern 对照实验**。读接口（`/v1/runs`）正常，但一切会占用资源的
+路由（建会话 / 跑任务）稳定 402→503，网关自己的错误信息就是「没有可用于新请求的 Token，
+请检查账户状态或等待冷却结束」。这不是脚本或 key 的问题（key 无效会是 401；历史 run
+记录说明账号以前跑得通）。
 
 ## 恢复后怎么继续
 

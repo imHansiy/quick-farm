@@ -18,6 +18,8 @@ import argparse
 import json
 import sys
 import time
+
+sys.stdout.reconfigure(line_buffering=True)  # nohup 下也要实时出日志
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,20 +49,47 @@ SCHEMA = {
 }
 
 
+def api_retry(method: str, path: str, body: dict | None = None, *,
+              attempts: int = 14, delay: float = 20.0, log=print) -> dict:
+    """网关的 token 池会间歇性耗尽（402/502/503），这里退避重试。"""
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            return api_call(method, path, body) if body is not None \
+                else api_call(method, path)
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc)
+            last = exc
+            retryable = any(code in detail for code in
+                            ("402", "429", "502", "503", "TOKEN_POOL_EMPTY",
+                             "Payment Required"))
+            log(f"[skyvern] {method} {path} 失败（{detail[:120]}），"
+                f"{'重试' if retryable else '不重试'} {i + 1}/{attempts}")
+            if not retryable:
+                raise
+            time.sleep(delay)
+    raise last  # type: ignore[misc]
+
+
 def run_task(url: str, prompt: str, *, session_id: str | None = None,
-             max_steps: int = 12, timeout_s: int = 600, log=print) -> dict:
+             max_steps: int = 12, timeout_s: int = 900, log=print) -> dict:
     body = {"url": url, "prompt": prompt, "max_steps": max_steps,
             "data_extraction_schema": SCHEMA}
     if session_id:
         body["browser_session_id"] = session_id
-    created = api_call("POST", "/v1/run/tasks", body)
+    created = api_retry("POST", "/v1/run/tasks", body, log=log)
     run_id = created.get("run_id") or created.get("task_run_id")
     log(f"[skyvern] run_id={run_id} session={session_id or '-'}")
     deadline = time.time() + timeout_s
     run: dict = {}
     while time.time() < deadline:
         time.sleep(10)
-        run = api_call("GET", f"/v1/runs/{run_id}")
+        try:
+            run = api_retry("GET", f"/v1/runs/{run_id}", attempts=3, delay=15,
+                             log=log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[skyvern] 轮询失败：{str(exc)[:120]}")
+            continue
         status = run.get("status")
         if status in ("completed", "failed", "terminated", "cancelled"):
             log(f"[skyvern] status={status} steps={run.get('step_count')}")
@@ -90,11 +119,11 @@ def main() -> int:
     print(f"[mail] {box.email}")
 
     session_id = args.session
-    if not session_id:
-        sess = api_call("POST", "/v1/browser_sessions", {})
-        session_id = sess.get("browser_session_id") or sess.get("session_id")
-        print(f"[skyvern] browser_session={session_id}")
     try:
+        if not session_id:
+            sess = api_retry("POST", "/v1/browser_sessions", {})
+            session_id = sess.get("browser_session_id") or sess.get("session_id")
+            print(f"[skyvern] browser_session={session_id}")
         step1 = run_task(
             qs.SIGNUP_URL,
             f"这是 AWS 的注册页。请依次做："
