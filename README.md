@@ -42,7 +42,10 @@ AWS Quick（Amazon Quick）账号自动注册与本地 OAuth 凭证导出控制�
 
 下一步（详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)）：① 自有信誉域（如 `hansiy.net`）加进 CF 临时邮箱部署（worker `DOMAINS` + MX/Email Routing），
 或直接在自有域上做 catch-all → Worker；② 给 KERNEL 会话接住宅/ISP 代理（需在 KERNEL 账号级注册代理资源，网关池无法跨账号引用）；
-③ 试 `gpu: true` 会话消除无 WebGL 的指纹差异。
+③ 试 `gpu: true` 会话消除无 WebGL 的指纹差异；④ 用 **Skyvern 云浏览器**再跑一遍做对照实验
+（脚本已就绪：`python3 scripts/skyvern_quick_signup.py`，当前阻塞在 Skyvern 账户额度——
+网关读接口 200，但建会话/跑任务返回 `402`→`503 SKYVERN_TOKEN_POOL_EMPTY`，见
+[`docs/SKYVERN-PROBE.md`](docs/SKYVERN-PROBE.md)）。
 
 
 ## 这是什么 / 产物

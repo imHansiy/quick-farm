@@ -34,7 +34,19 @@
 补充可查项：`gpu: true`（需 `region=us-east` + headful）会去掉「无 WebGL」这一指纹差异；
 把每次注册之间的间隔拉长到小时级；用真实 Chrome 的 profile 复用。
 
-## 2. 凭证导出（`export_only.py`）
+## 2. Skyvern 云浏览器作为第二条后端（阻塞在额度）
+
+已备好对照实验脚本 [`scripts/skyvern_quick_signup.py`](../scripts/skyvern_quick_signup.py)：
+同一套「填邮箱 → 姓名 → 停手」流程改由 Skyvern 云浏览器执行，用来分辨 ERR-837 是
+「邮箱域信誉」还是「KERNEL 出口/环境」。
+
+实测（2026-12-04）：Skyvern 代理网关**读接口正常**（`GET /v1/runs` 200），
+但一切会消耗资源的路由（`POST /v1/browser_sessions`、`POST /v1/run/tasks`）返回
+`402 Payment Required` → 随后稳定 `503 {"error":"SKYVERN_TOKEN_POOL_EMPTY"}`。
+所以现在跑不了，需要先把 Skyvern 账户额度/网关 token 池恢复；恢复后一条命令即可复跑，
+判定逻辑已内置（见 [docs/SKYVERN-PROBE.md](SKYVERN-PROBE.md)）。
+
+## 3. 凭证导出（`export_only.py`）
 
 上游用本地 Playwright 的 `ctx.route()` 拦截 `http://localhost:18080/**` 抓 OAuth code。
 云浏览器里那个回环地址是**浏览器 VM 自己的 localhost**，本地拦截不再成立。两条可行改法：
@@ -45,13 +57,13 @@
 现状：`export_only.py` 保留为显式「未移植」占位；导出请先用网关自带的
 OAuth 网页授权（kuk-888/aws-quick2api 的 2 步向导 / Trash-Makers/awsquick-2api 手动导入）。
 
-## 3. 控制台的邮箱池管理
+## 4. 控制台的邮箱池管理
 
 `server/app.py` 已经：注册任务把 `--provider` 交给 `register.py`；`/api/mailboxes`
 附带两条通道的 `stats()`（取不到不影响列表）。还没做的是「在控制台里建 CF 临时邮箱地址 /
 领 Outlook 池号 / 回收」的按钮——现在靠 `mailpool` 的 CLI 或 `scripts/smoke_mail.py`。
 
-## 4. 本地 Playwright 后端
+## 5. 本地 Playwright 后端
 
 本轮按需求**彻底移除**了本地浏览器路径（`requirements.txt` 不再有 playwright）。
 若以后想在本地复现问题，可以在 `cloudbrowser/driver.py` 旁边加一个
