@@ -1,95 +1,110 @@
 #!/usr/bin/env python3
-"""Verify a bot-registered Quick account can sign in and reach the workspace.
-Usage: login_check.py <local> [--residential]
-Password comes from accounts.json (written by register.py); never printed.
+"""账号存活复验（云浏览器版）：用已注册的邮箱+密码登一次 Quick。
+
+    python3 login_check.py user@example.com [--env-file .env]
+
+判定口径：登录后 URL 命中 `quick.aws.com` 视为可用；出现手机号/绑卡闸门记
+`phone_gate`；出现 ERR-837 / 密码错误等按原文回报。
 """
-import json, os, re, sys, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import register as R
-from playwright.sync_api import sync_playwright
+from __future__ import annotations
 
-def main():
-    local = sys.argv[1]
-    accs = json.load(open(R.ACCOUNTS_FILE)) if os.path.exists(R.ACCOUNTS_FILE) else {}
-    rec = accs.get(local)
-    if not rec: raise SystemExit(f'no account record for {local}')
-    email_addr, password = rec['email'], rec['password']
-    raw = os.environ.get('QUICK_BOT_PROXY', '').strip()
-    proxy = R.playwright_proxy(raw)
-    exe = os.path.expanduser('~/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome')
-    kw = {'executable_path': exe} if os.path.exists(exe) else {}
-    if proxy:
-        kw['proxy'] = proxy
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, **kw,
-            ignore_default_args=['--enable-automation'],
-            args=['--disable-blink-features=AutomationControlled', '--no-sandbox',
-                  '--ignore-certificate-errors'])
-        ctx = browser.new_context(
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            viewport={'width': 1280, 'height': 860}, locale='en-US')
-        ctx.route('**/*', lambda route: route.abort()
-                  if route.request.resource_type in ('image', 'media', 'font')
-                  else route.continue_())
-        page = ctx.new_page()
-        # Enter via the Quick landing page like register.py does — the
-        # captured platform workflow URL expires and lands on an AWS
-        # error page ("It's not you, it's us").
-        page.goto('https://aws.amazon.com/quick/', timeout=120000, wait_until='domcontentloaded')
-        page.wait_for_timeout(4000)
-        href = page.evaluate("""() => {
-            const a = document.querySelector('[data-testid="create-account-button"]')
-                || [...document.querySelectorAll('a')].find(x => /Try Quick for free/i.test(x.textContent));
-            if (a) { a.click(); return a.href; }
-            return null;
-        }""")
-        if not href: raise SystemExit('signup button not found')
-        page.wait_for_timeout(5000)
-        pages = ctx.pages
-        if len(pages) > 1:
-            page = pages[-1]
-        page.wait_for_load_state('domcontentloaded', timeout=90000)
-        page.wait_for_timeout(4000)
-        email_in = R.wait_step(page, ['input[type="email"]', 'input[name="email"]',
-                                      'input[placeholder*="example.com" i]'])
-        if not email_in: raise SystemExit('email input not found')
-        R.type_like_human(email_in, email_addr)
-        if not R.click_continue(page): raise SystemExit('continue after email failed')
-        pw = R.wait_step(page, ['input[type="password"]'], text_needles=('password',))
-        pw_in = R.first_visible(page, ['input[type="password"]'])
-        if not pw_in: raise SystemExit('password input not found')
-        R.type_like_human(pw_in, password)
-        if not R.click_continue(page): raise SystemExit('continue after password failed')
-        ok = False
-        for _ in range(40):
-            page.wait_for_timeout(5000)
-            url = page.url
-            m = re.search(r'quick\.aws\.com/sn/account/(\d+)', url)
-            if m:
-                print(f'[ok] signed in; account_id={m.group(1)} url={url}', flush=True)
-                ok = True; break
-            if 'quick.aws.com' in url:
-                print(f'[ok] reached quick.aws.com: {url}', flush=True)
-                ok = True; break
-            try:
-                txt = page.inner_text('body').lower()
-            except Exception:
-                txt = ''
-            if 'your account is ready' in txt:
-                print(f'[ok] bootstrap page (account exists): {url}', flush=True)
-                ok = True; break
-            if 'verification code' in txt or 'verify your email' in txt:
-                code = R.latest_otp(local, time.time() - 600, email_addr=email_addr)
-                if code:
-                    otp_in = R.first_visible(page, ['input[placeholder*="6-digit" i]',
-                                                    'input[type="text"]', 'input[type="tel"]'])
-                    if otp_in:
-                        R.type_like_human(otp_in, code)
-                        R.click_continue(page)
-        R.shot(page, f'{local}-login-check')
-        if not ok:
-            print(f'[fail] final url={page.url}', flush=True)
-        browser.close()
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
 
-if __name__ == '__main__':
-    main()
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+
+from cloudbrowser import CloudBrowser, CloudBrowserError  # noqa: E402
+from cloudbrowser.flows import quick_signup as qs  # noqa: E402
+from cloudbrowser.kernel_client import KernelClient, load_env_into_environ  # noqa: E402
+
+ACCOUNTS_FILE = BASE / "accounts.json"
+
+
+def load_account(email: str) -> dict:
+    if not ACCOUNTS_FILE.exists():
+        return {}
+    try:
+        return (json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8")) or {}).get(email, {})
+    except ValueError:
+        return {}
+
+
+def check(email: str, password: str, *, env_file: str | None = None,
+          password_submit: str = "close") -> dict:
+    load_env_into_environ(env_file)
+    result: dict = {"email": email}
+    with CloudBrowser(client=KernelClient.from_env(),
+                      name=f"qf-login-{email.split('@')[0][:20]}",
+                      stealth=True, timeout_seconds=900,
+                      debug_dir=BASE / "debug") as browser:
+        browser.goto("https://aws.amazon.com/quick/", wait_ms=3000)
+        browser.dismiss_cookie_banner()
+        if not browser.click_button(r"^sign in$", timeout_sec=10):
+            browser.goto("https://quick.aws.com/", wait_ms=3000)
+        time.sleep(2)
+        email_sel = browser.wait_any(qs.EMAIL_SELECTORS, timeout_sec=45)
+        if not email_sel:
+            result |= {"status": "no_email_input", "url": browser.url()}
+            return result
+        browser.set_input(email_sel, email)
+        browser.click_continue()
+        time.sleep(3)
+        pw_sel = browser.wait_any(qs.PASSWORD_SELECTORS, timeout_sec=60)
+        if not pw_sel:
+            result |= {"status": "no_password_page", "url": browser.url()}
+            return result
+        browser.set_input(pw_sel, password)
+        browser.click_continue()
+        time.sleep(4)
+        otp_sel = browser.wait_any(qs.OTP_SELECTORS, timeout_sec=30)
+        if otp_sel:
+            from mailpool import Mailbox, get_provider
+            mail = get_provider("outlook-direct")
+            code = mail.wait_code(Mailbox(email=email, kind=mail.name),
+                                  after_ts=time.time() - 300, timeout=180)
+            if code:
+                browser.set_input(otp_sel, code)
+                browser.click_continue()
+                time.sleep(5)
+        url = browser.url()
+        body = browser.text().lower()
+        if "quick.aws.com" in url:
+            result |= {"status": "alive", "url": url}
+        elif any(n in body for n in qs.PHONE_GATE_NEEDLES):
+            result |= {"status": "phone_gate", "url": url}
+        else:
+            result |= {"status": "unknown", "url": url, "text": body[:200]}
+        shot = browser.screenshot(BASE / "debug" / f"login-{email.replace('@', '_at_')}.png")
+        if shot:
+            result["screenshot"] = shot
+    return result
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="AWS Quick 账号存活复验（云浏览器）")
+    ap.add_argument("email")
+    ap.add_argument("--password", default=None, help="缺省从 accounts.json 取")
+    ap.add_argument("--password-submit", default="close")
+    ap.add_argument("--env-file", default=None)
+    args = ap.parse_args()
+    rec = load_account(args.email)
+    password = args.password or rec.get("password")
+    if not password:
+        print(f"找不到 {args.email} 的密码（accounts.json 里没有，也没给 --password）")
+        return 2
+    try:
+        result = check(args.email, password, env_file=args.env_file,
+                       password_submit=args.password_submit)
+    except CloudBrowserError as exc:
+        print(f"[fail] 云浏览器：{exc}")
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0 if result.get("status") == "alive" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

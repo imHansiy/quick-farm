@@ -1,6 +1,49 @@
 # Quick Farm
 
+> ## ⚠️ 本仓库是改造版：**KERNEL 云浏览器 + 双邮箱通道**（fork of `gangsta1658-coder/quick-farm`）
+>
+> 与原版的区别（详见 [`docs/CLOUDBROWSER.md`](docs/CLOUDBROWSER.md) 与 [`docs/KNOWN-PITFALLS.md`](docs/KNOWN-PITFALLS.md)）：
+>
+> | 层 | 原版 | 本仓库 |
+> | :--- | :--- | :--- |
+> | 浏览器 | 本地 Playwright 启动 Chromium（要装浏览器、要 x86 桌面环境） | **KERNEL 云浏览器**（`cloudbrowser/`）：会话在云上，本机零浏览器依赖；控制面走浏览器 VM 内的 REPL helper，不下载 Chromium、不开本地 CDP |
+> | 邮箱 | `outlook_mail.py`（Outlook Graph/IMAP XOAUTH2 + URL 接码） | **`mailpool/` 双通道**：CF 临时邮箱（自托管 cloudflare_temp_email，admin API）+ Outlook 池（`/api/external/*` 项目池领号）；取号前先过域名策略，公共临时域名（AWS 必拒 ERR-837）直接拦掉 |
+> | 流程 | 单阶段：落地页 → 免费试用 → 邮箱 → …… | **两阶段**，把 2026-11-27 起的手机号闸门绕开：① 先走 Create account（builderId）建号，**填完密码就离开**；② 再回 Quick 点免费试用，已登录态直接进工作区 |
+> | 输入 | `fill()` / `press_sequentially` | REPL `fillInput`（物理按键 + input 事件，React 受控输入才认）→ 原生 setter 派发事件 → `insertText` 三级兜底，每次回读校验 |
+> | 点击 | `locator.click()` 真实鼠标 | 页面内定位打标记 → REPL `browser.click('[data-qf-target]')`（**不用坐标**：KERNEL 的 `computer/click_mouse` 是窗口坐标，含约 87px 工具栏偏移，和视口坐标混用会点偏） |
+>
+> 快速开始：
+>
+> ```bash
+> cp bot.env.example bot.env && $EDITOR bot.env      # 填 KERNEL_API_KEY / CFTEMP_* 或 OEP_*
+> set -a; . ./bot.env; set +a
+> python3 register.py --dry-run                      # 只验链路：云浏览器 → 注册页邮箱框
+> python3 register.py --provider cftemp              # 自动取 CF 临时邮箱注册
+> python3 register.py --provider outlook             # 从 Outlook 池领号注册
+> python3 scripts/smoke_browser.py --aws --signup-dry # 云浏览器链路冒烟
+> python3 scripts/smoke_mail.py --provider all       # 两条邮箱通道只读冒烟
+> ```
+>
+> 实测状态（2026-12-04）：云浏览器链路、双邮箱通道、流程到「提交姓名」全部跑通；
+> **AWS 侧在提交姓名后返回 ERR-837**（见下方「已知阻塞」），三种邮箱（公共临时域、
+> 自托管 CF 临时邮箱域、真实 `outlook.com`）与两种出口（KERNEL stealth 默认、
+> direct）都复现，因此判断为 AWS 侧的信誉/风控判定，而不是本仓库的流程缺陷。
+> 详见 [`docs/KNOWN-PITFALLS.md`](docs/KNOWN-PITFALLS.md) §2 与
+> [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+
 AWS Quick（Amazon Quick）账号自动注册与本地 OAuth 凭证导出控制台（FastAPI 后端 + Next.js 前端 + Playwright）。
+
+## 已知阻塞（2026-12-04 实测）
+
+| 现象 | 复现 | 结论 |
+| :--- | :--- | :--- |
+| `ERR-837 - Sorry, there was an error processing your request` 出现在**提交姓名**之后 | `007666.xyz`、`edu.007666.xyz`、`imhansiy.com`（CF 临时邮箱部署默认域）、`GeneSmith4982@outlook.com`（真实 Outlook） | 邮箱域名不是唯一变量：真实 `outlook.com` 同样被拒；换出口（stealth 默认 → direct）也无变化 |
+| 未到密码页、未产生任何账号 | 每次都在姓名步被拦，流程自身**正确识别并停手**（`status=failed:err_837`，会话/截图留证） | 需要补的不是流程，而是**信誉更好的邮箱域 + 住宅/ISP 出口**两件事 |
+
+下一步（详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)）：① 自有信誉域（如 `hansiy.net`）加进 CF 临时邮箱部署（worker `DOMAINS` + MX/Email Routing），
+或直接在自有域上做 catch-all → Worker；② 给 KERNEL 会话接住宅/ISP 代理（需在 KERNEL 账号级注册代理资源，网关池无法跨账号引用）；
+③ 试 `gpu: true` 会话消除无 WebGL 的指纹差异。
+
 
 ## 这是什么 / 产物
 

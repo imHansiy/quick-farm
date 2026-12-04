@@ -125,16 +125,18 @@ def _safe_proxy_label(raw):
 def _subprocess_env(provider, local=None, email_addr=None, use_proxy=True,
                     proxy_url=None):
     env = dict(os.environ)
-    if proxy_url is not None:
-        env["QUICK_BOT_PROXY"] = proxy_url
-    else:
-        env["QUICK_BOT_PROXY"] = _resolve_proxy_url(_proxy_url()) if use_proxy else ""
-    if provider in ("outlook", "url"):
-        tok = _outlook_token_path()
-        if tok:
-            env["OUTLOOK_TOKEN_FILE"] = tok
-        if email_addr:
-            env["QUICKFARM_EMAIL"] = email_addr
+    # 云浏览器版的出口由 KERNEL 决定：走代理=用 Kernel 自带 stealth 出口（默认），
+    # 不走代理=会话直连（mode=direct）。裸代理 URL 无法直传（需先在 Kernel 注册）。
+    env["QUICKFARM_CHAT_NOTE"] = (
+        "出口：KERNEL stealth 默认" if use_proxy else "出口：KERNEL direct")
+    env.pop("QUICK_BOT_KERNEL_PROXY", None)
+    if not use_proxy:
+        env["QUICK_BOT_KERNEL_PROXY"] = "direct"
+    if provider in ("outlook", "outlook-direct", "url", "cftemp"):
+        env["QUICKFARM_MAIL_PROVIDER"] = (
+            "outlook-direct" if provider == "url" else provider)
+    if email_addr:
+        env["QUICKFARM_EMAIL"] = email_addr
     return env
 
 
@@ -168,8 +170,13 @@ def _run_register_task(task, items, use_proxy, do_export):
                 failed.append(local)
                 continue
             item_proxy = _resolve_proxy_url(proxy_template) if use_proxy else ""
-            cmd = [PY, os.path.join(BASE, "register.py"), local]
-            log(f"[task] register {email_addr}: {' '.join(cmd[1:])}")
+            # 云浏览器版：邮箱通道交给 mailpool；给了具体地址就按地址跑（不领号）
+            provider_arg = "outlook-direct" if provider == "url" else provider
+            cmd = [PY, os.path.join(BASE, "register.py")]
+            if provider_arg not in ("outlook", None):
+                cmd += ["--provider", provider_arg]
+            cmd += [email_addr or local]
+            log(f"[task] register {email_addr or local}: {' '.join(cmd[1:])}")
             proc = subprocess.Popen(
                 cmd, cwd=BASE, env=_subprocess_env(provider, local,
                                                    email_addr,
@@ -317,7 +324,21 @@ def mailboxes(x_admin_token: str = Header(default="")):
             "has_key": bool(rec.get("gateway_key")),
             "mail_protocol": info.get("protocol") or None,
         })
-    return {"mailboxes": out}
+    pools = {}
+    try:  # 邮箱池概况（CF 临时邮箱 / Outlook 池），取不到不影响列表
+        import sys as _sys
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        from mailpool import providers as _mail_providers
+        for name in ("cftemp", "outlook"):
+            try:
+                pools[name] = _mail_providers()[name]().stats()
+            except Exception as exc:  # noqa: BLE001
+                pools[name] = {"ok": False, "error": str(exc)[:120]}
+    except Exception as exc:  # noqa: BLE001
+        pools = {"error": str(exc)[:120]}
+    return {"mailboxes": out, "pools": pools}
 
 
 @app.post("/api/mail/outlook/import")
