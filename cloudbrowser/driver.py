@@ -172,6 +172,16 @@ class CloudBrowser:
 
     # ------------------------------------------------------------ 页面操作
 
+    def clear_cookies(self) -> None:
+        """尽力清空会话 cookie（云浏览器侧用页面 JS 清非 HttpOnly 的）。"""
+        try:
+            self.js("(() => { document.cookie.split(';').forEach((c) => {"
+                    " const k = c.split('=')[0].trim();"
+                    " document.cookie = k + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';"
+                    " }); return document.cookie; })()")
+        except CloudBrowserError as exc:
+            self.log(f"[cb] 清 cookie 失败：{exc}")
+
     def goto(self, url: str, wait_ms: int = 1200) -> dict:
         self.run(f"await browser.gotoUrl({_q(url)}); await browser.waitMs({int(wait_ms)});"
                  " return true;")

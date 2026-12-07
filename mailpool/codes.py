@@ -61,7 +61,16 @@ def _is_noise(text: str, start: int, end: int) -> bool:
     """按前后紧邻字符判断这个 6 位数字是不是噪声。"""
     before = text[start - 1] if start > 0 else ""
     after = text[end] if end < len(text) else ""
-    return before in _NOISE_BEFORE or after in _NOISE_AFTER
+    if before in _NOISE_BEFORE or after in _NOISE_AFTER:
+        return True
+    # 邮箱地址/用户名里的数字（如 genesmith4982@outlook.com 里的 4982）不是验证码：
+    # 前后 40 字符窗口里出现 `xxx@domain` 形态且数字紧贴字母时判为噪声。
+    window = text[max(0, start - 40):min(len(text), end + 40)]
+    if "@" in window and (before.isalnum() or after.isalnum()):
+        return True
+    if before.isdigit() or after.isdigit():
+        return True
+    return False
 
 
 def extract_code(*parts: str | None) -> str | None:

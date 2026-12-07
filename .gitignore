@@ -23,3 +23,7 @@ web/next-env.d.ts
 # OS
 .DS_Store
 Thumbs.db
+
+# 代理清单（含 token，永不入库）
+proxies/
+.venv-proxy/

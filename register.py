@@ -34,6 +34,7 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 from cloudbrowser import CloudBrowser, CloudBrowserError  # noqa: E402
+from cloudbrowser.local_driver import LocalBrowser  # noqa: E402
 from cloudbrowser.flows import quick_signup  # noqa: E402
 from cloudbrowser.kernel_client import (KernelClient, env as kenv,  # noqa: E402
                                         load_env_into_environ)
@@ -107,7 +108,10 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
         box = Mailbox(email=target, kind=mail.name)
         dp.assert_usable_domain(box.email)
     elif not args.dry_run:
-        box = mail.acquire()
+        if args.domain and mail.name == "cftemp":
+            box = mail.acquire(domain=args.domain)
+        else:
+            box = mail.acquire()
         dp.assert_usable_domain(box.email)
     log(f"[mail] provider={mail.name} box={box.email if box else '-'}")
 
@@ -128,18 +132,30 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
         save_account(email_key, rec)
     log(f"[start] {email_key} name={name} dry_run={args.dry_run}")
 
-    client = KernelClient.from_env()
-    browser = CloudBrowser(
-        client=client,
-        name=f"qf-{email_key.split('@')[0][:24]}-{secrets.token_hex(2)}",
-        stealth=True,
-        headless=args.headless,
-        timeout_seconds=args.session_timeout,
-        proxy=(os.environ.get("QUICK_BOT_KERNEL_PROXY") or None),
-        tags={"task": "aws-quick-signup", "provider": rec["provider"]},
-        debug_dir=BASE / "debug",
-        log=log,
-    )
+    session_name = f"qf-{email_key.split('@')[0][:24]}-{secrets.token_hex(2)}"
+    if args.backend == "local":
+        # 本地 Chromium：可以直连裸代理 URL（KERNEL 只接受它自己注册的代理资源）
+        browser = LocalBrowser(
+            name=session_name,
+            headless=not args.headful,
+            timeout_seconds=args.session_timeout,
+            proxy=(args.proxy or None),
+            debug_dir=BASE / "debug",
+            log=log,
+        )
+        rec["browser"] = "local-chromium"
+    else:
+        browser = CloudBrowser(
+            client=KernelClient.from_env(),
+            name=session_name,
+            stealth=True,
+            headless=args.headless,
+            timeout_seconds=args.session_timeout,
+            proxy=(os.environ.get("QUICK_BOT_KERNEL_PROXY") or None),
+            tags={"task": "aws-quick-signup", "provider": rec["provider"]},
+            debug_dir=BASE / "debug",
+            log=log,
+        )
     rc = 1
     try:
         browser.start()
@@ -147,7 +163,8 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
             log(f"[note] {kenv('QUICKFARM_CHAT_NOTE')}")
         result = quick_signup.register(
             browser, mail, box, name=name, password=password,
-            password_submit=args.password_submit, dry_run=args.dry_run, log=log)
+            password_submit=args.password_submit, dry_run=args.dry_run,
+            fresh_phase_b=args.fresh_phase_b, log=log)
         rec |= result
         rec["session_id"] = browser.session_id
         rec["status"] = result.get("status", "unknown")
@@ -168,8 +185,10 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
         rec |= {"status": "failed:browser", "error": str(exc)[:400]}
         log(f"[fail] 云浏览器：{exc}")
     except Exception as exc:  # noqa: BLE001
+        import traceback
         rec |= {"status": "failed:unknown", "error": f"{type(exc).__name__}: {exc}"[:400]}
         log(f"[fail] {type(exc).__name__}: {exc}")
+        log(traceback.format_exc()[-1200:])
     finally:
         if args.keep_open and browser.session_id:
             rec["session_kept"] = browser.session_id
@@ -196,19 +215,28 @@ def main() -> int:
                     default=kenv("QUICKFARM_MAIL_PROVIDER"),
                     help="邮箱通道；缺省读 QUICKFARM_MAIL_PROVIDER / MAIL_PROVIDER")
     ap.add_argument("--name", default=None, help="注册用的姓名（缺省随机常见英文名）")
+    ap.add_argument("--domain", default=None,
+                    help="CF 临时邮箱域名（cftemp 通道；缺省由服务端轮换）")
     ap.add_argument("--dry-run", action="store_true",
                     help="只验证云浏览器链路到注册页邮箱框，不创建账号")
     ap.add_argument("--password-submit", choices=["close", "continue"],
                     default=kenv("QUICKFARM_PASSWORD_SUBMIT") or "close",
                     help="填完密码后的动作：close=直接离开（坑 K2 推荐）；"
                          "continue=提交并观察是否弹手机号")
+    ap.add_argument("--backend", choices=["kernel", "local"], default="kernel",
+                    help="kernel=KERNEL 云浏览器（默认）；local=本地 Chromium，"
+                         "可直连裸代理 URL")
     ap.add_argument("--headless", action="store_true",
-                    help="无头会话（省钱、无截图/回放；默认人头，便于取证）")
+                    help="无头会话（kernel 默认人头便于取证；local 默认无头）")
+    ap.add_argument("--headful", action="store_true",
+                    help="local 后端下带头显示（需要 X/wayland）")
     ap.add_argument("--session-timeout", type=int,
                     default=int(kenv("QUICKFARM_SESSION_TIMEOUT") or 1800),
                     help="云浏览器 idle 超时（秒）")
     ap.add_argument("--proxy", default=kenv("QUICK_BOT_KERNEL_PROXY"),
                     help="KERNEL 代理引用：default/direct 或 {\"name\": \"<代理名>\"}")
+    ap.add_argument("--fresh-phase-b", action="store_true",
+                    help="Phase B 前清空 cookie：绕开 AWS 计费/绑卡漏斗，走 Quick 独立注册")
     ap.add_argument("--keep-open", action="store_true",
                     help="流程结束后保留云浏览器会话（人工接管/排查）")
     ap.add_argument("--env-file", default=None, help="显式指定 .env/bot.env")

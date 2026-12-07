@@ -154,11 +154,137 @@ def _on_name_page(browser) -> str | None:
 def _input_fingerprint(browser) -> str:
     try:
         return str(browser.js(
-            "[...document.querySelectorAll('input')].slice(0, 6)"
-            ".map((e) => (e.type || '') + ':' + (e.placeholder || e.name || e.id || ''))"
+            "[...document.querySelectorAll('input')].filter(e => e.offsetParent !== null)"
+            ".slice(0, 12).map((e) => (e.type || 'text') + ':'"
+            " + (e.name || e.id || e.getAttribute('aria-label') || e.placeholder || ''))"
             ".join(' | ')") or "")
     except Exception:
         return "?"
+
+
+def _mark_inputs(browser, *, only=None) -> list[dict]:
+    """把可见输入框打上 data-qf-idx 标记并返回其属性，便于按语义填值。"""
+    script = (
+        "(() => { const out = [];"
+        " const list = [...document.querySelectorAll('input')].filter("
+        "   (e) => e.offsetParent !== null && !['hidden','checkbox','radio','submit','button']"
+        "     .includes((e.type || 'text').toLowerCase()));"
+        " list.forEach((e, i) => { e.setAttribute('data-qf-idx', String(i));"
+        "   out.push({idx: i, type: (e.type || 'text').toLowerCase(), name: e.name || '',"
+        "     id: e.id || '', ph: e.placeholder || '',"
+        "     aria: e.getAttribute('aria-label') || '', val: e.value || ''}); });"
+        " return out; })()")
+    return browser.js(script) or []
+
+
+def _fill_account_creation(browser, username: str, password: str, log=print) -> dict:
+    """处理「创建用户名 + 密码」页（state= get-verified-username）。"""
+    out = {"username": False, "password": False}
+    fields = _mark_inputs(browser)
+    log(f"[create] 输入框：{[(f['idx'], f['type'], f['name'] or f['id'], f['ph'][:18]) for f in fields]}")
+    text_sel = password_sel = None
+    for f in fields:
+        hint = f"{f['name']} {f['id']} {f['ph']} {f['aria']}".lower()
+        if f["type"] in ("password",) and password_sel is None:
+            password_sel = f'input[data-qf-idx="{f["idx"]}"]'
+        elif f["type"] in ("text", "email") and text_sel is None and "email" not in hint:
+            text_sel = f'input[data-qf-idx="{f["idx"]}"]'
+    if text_sel:
+        out["username"] = bool(browser.set_input(text_sel, username))
+    for f in fields:
+        if f["type"] == "password":
+            browser.set_input(f'input[data-qf-idx="{f["idx"]}"]', password)
+            out["password"] = True
+    if password_sel is None:
+        for sel in PASSWORD_SELECTORS:
+            if browser.first_visible([sel]):
+                browser.set_input(sel, password)
+                out["password"] = True
+                break
+    # 密码框用「重新标记 + 逐个回读」的方式填，绕开重渲染导致的错位
+    if password:
+        lens = _fill_password_pair(browser, password, log=log)
+        out["password_lens"] = lens
+    browser.click_continue()
+    time.sleep(2)
+    after = _mark_inputs(browser)
+    out["after"] = [(f["idx"], f["type"], (f["val"] or "")[:6]) for f in after]
+    try:
+        out["validation"] = browser.js(
+            "[...document.querySelectorAll('div,span,p,li')]"
+            ".filter((e) => e.offsetParent !== null"
+            " && /invalid|must match|requirement|already|error/i.test(e.textContent || ''))"
+            ".map((e) => (e.textContent || '').trim().slice(0, 60)).slice(0, 8)")
+    except Exception:
+        out["validation"] = []
+    log(f"[create] 填后状态：{out['after']} 校验提示={out['validation']}")
+    return out
+
+
+def _fill_password_pair(browser, password: str, log=print) -> list[int]:
+    """把页面上所有可见密码框填成同一密码，逐个回读校验（最多 3 轮）。
+
+    AWS 这个页面每次输入都会重渲染 input 元素，所以必须**每次重新标记**再写，
+    不能缓存选择器——否则第二个框会写到已经被替换掉的旧节点上（表现为只进去
+    前几个字符）。
+    """
+
+    def mark() -> int:
+        return int(browser.js(
+            "(() => { const ps = [...document.querySelectorAll('input[type=password]')]"
+            ".filter((e) => e.offsetParent !== null);"
+            " ps.forEach((e, i) => e.setAttribute('data-qf-pw', String(i)));"
+            " return ps.length; })()") or 0)
+
+    def values() -> list:
+        return browser.js(
+            "[...document.querySelectorAll('input[type=password]')]"
+            ".filter((e) => e.offsetParent !== null).map((e) => e.value)") or []
+
+    count = mark()
+    log(f"[create] 可见密码框 {count} 个")
+    for idx in range(count):
+        for attempt in range(3):
+            if mark() <= idx:
+                break
+            sel = f'input[data-qf-pw="{idx}"]'
+            browser.click(sel)
+            time.sleep(0.25)
+            browser.press("Control+a")
+            browser.type_text(password)
+            time.sleep(0.5)
+            val = browser.js(
+                "(() => { const e = document.querySelector(%s);"
+                " return e ? e.value : null; })()" % js_str(sel))
+            if val == password:
+                break
+            log(f"[create] 密码框 {idx} 第 {attempt + 1} 次回读不符"
+                f"（{str(val)[:8]}）")
+    return [len(v or "") for v in values()]
+
+
+def _wait_leave_signup(browser, log=print, timeout_s: int = 90) -> str:
+    """等建号页离开 signin.aws（成功才继续 Phase B）。"""
+    _wait_leave_signup._last = ""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            url = browser.url()
+        except Exception:
+            time.sleep(2)
+            continue
+        if "signin.aws" not in url or "/signup" not in url:
+            return url
+        body = _body_lower(browser)
+        if body != _wait_leave_signup._last:
+            _wait_leave_signup._last = body
+            if any(n in body for n in ("already exists", "invalid", "error", "must match")):
+                log(f"[create] 页面提示：{body[:160]}")
+        time.sleep(3)
+    try:
+        return browser.url()
+    except Exception:
+        return ""
 
 
 def _handle_step_pages(browser, mail, box, name: str, after_ts: float,
@@ -168,6 +294,7 @@ def _handle_step_pages(browser, mail, box, name: str, after_ts: float,
     每一步都带「填完没推进就重试」的兜底：AWS 的 SPA 偶尔吞掉一次点击。
     """
     name_done = otp_done = False
+    resend_clicked = False
     name_submits = otp_submits = 0
     last_submit = 0.0
     last_log = 0.0
@@ -185,8 +312,20 @@ def _handle_step_pages(browser, mail, box, name: str, after_ts: float,
         # --- 验证码页
         otp_sel = browser.first_visible(OTP_SELECTORS)
         if otp_sel:
-            if not otp_done:
-                code = mail.wait_code(box, after_ts=after_ts, timeout=180)
+            if not otp_done and not resend_clicked:
+                # 有些流程要先点「发送验证码」才会真发信；先等一轮再补点
+                code = mail.wait_code(box, after_ts=after_ts, timeout=75)
+                if not code:
+                    clicked = False
+                    for pattern in (r"^send code$", r"^send a code$", r"^resend$",
+                                    r"resend code", r"send verification code",
+                                    r"send new code", r"^\s*send\s*$"):
+                        if browser.click_button(pattern, timeout_sec=3):
+                            clicked = True
+                            log(f"[otp] 点了重发按钮（{pattern}）")
+                            break
+                    resend_clicked = clicked
+                    code = mail.wait_code(box, after_ts=after_ts, timeout=180)
                 if not code:
                     raise SignupError("等待邮箱验证码超时", "otp_timeout")
                 log("[otp] 收到验证码，回填")
@@ -255,8 +394,17 @@ def _fill_password(browser, password: str, mode: str, log=print) -> dict:
     return out
 
 
-def _phase_b_trial(browser, log=print, open_in_new_tab: bool = True) -> str:
-    """已登录态下走 Quick「免费试用」，正常情况下不会再要手机号。"""
+def _phase_b_trial(browser, log=print, open_in_new_tab: bool = True,
+                   fresh_session: bool = False) -> str:
+    """走 Quick「免费试用」。
+
+    fresh_session=True 时先清空 cookie：绕开「刚建好的 AWS 账号被 AWS 关联到
+    计费/绑卡漏斗」（`signup.aws.amazon.com/billing/signup/service?app=Amazon Quick`），
+    改为以 Quick 独立注册的身份进工作区。
+    """
+    if fresh_session and hasattr(browser, "clear_cookies"):
+        browser.clear_cookies()
+        time.sleep(1)
     old_tab = browser.current_tab() if open_in_new_tab else None
     if open_in_new_tab:
         browser.new_tab(QUICK_TRIAL_URL)
@@ -290,15 +438,26 @@ def _phase_b_trial(browser, log=print, open_in_new_tab: bool = True) -> str:
     if not clicked:
         raise SignupError("Quick 落地页没点到「Try Quick for free」", "cta_missing")
 
-    # CTA 会开新标签页；扫所有标签页等 quick.aws.com
-    url = browser.wait_tab_url("quick.aws.com", timeout_sec=90)
-    if not url:
-        gate = browser.wait_text(PHONE_GATE_NEEDLES, timeout_sec=10)
+    # CTA 会开新标签页；扫所有标签页等 quick.aws.com（同时盯当前页）
+    deadline = time.time() + 120
+    last_log = 0.0
+    while time.time() < deadline:
+        hit = browser.wait_tab_url("quick.aws.com", timeout_sec=5)
+        if hit:
+            return hit
+        cur = browser.url()
+        if "quick.aws.com" in cur:
+            return cur
+        if time.time() - last_log > 20:
+            last_log = time.time()
+            log(f"[phase-b] 等待跳转；tabs="
+                f"{[t.get('url', '')[:60] for t in browser.tabs()]}")
+        gate = browser.wait_text(PHONE_GATE_NEEDLES, timeout_sec=1)
         if gate:
             raise SignupError(f"Phase B 仍要求手机号/绑卡（{gate}）", "phone_gate")
-        raise SignupError(f"点击后没进入 quick.aws.com（当前 {browser.url()}）",
-                          "trial_not_reached")
-    return url
+        time.sleep(3)
+    raise SignupError(f"点击后没进入 quick.aws.com（当前 {browser.url()}）",
+                      "trial_not_reached")
 
 
 def _wait_workspace(browser, log=print, timeout_s: int = WORKSPACE_TIMEOUT_S) -> dict:
@@ -338,7 +497,7 @@ def _wait_workspace(browser, log=print, timeout_s: int = WORKSPACE_TIMEOUT_S) ->
 
 def register(browser, mail, box, *, name: str, password: str,
              password_submit: str = "close", dry_run: bool = False,
-             log=print) -> dict:
+             fresh_phase_b: bool = False, log=print) -> dict:
     """跑一遍注册。返回 dict（status/url/account_id/phone_gate/...）。
 
     dry_run=True 时只走到「邮箱输入框出现」就停，用于验证云浏览器链路，
@@ -359,14 +518,30 @@ def register(browser, mail, box, *, name: str, password: str,
     _submit_email(browser, box.email, log=log)
     if not _handle_step_pages(browser, mail, box, name, started, log=log):
         raise SignupError("name/OTP 阶段超时，未见密码页", "steps_stalled")
-    result |= _fill_password(browser, password, password_submit, log=log)
+
+    # AWS 的建号页分两种形态：
+    #   1) profile.aws.amazon.com 上的「设置密码」（只有密码框）
+    #   2) signin.aws.amazon.com/platform/.../signup?registrationCode=…
+    #      的 get-verified-username 步（用户名 + 密码 + 确认密码）
+    if "/signup" in browser.url() and "signin.aws" in browser.url():
+        username = re.sub(r"[^a-zA-Z0-9._-]", "", box.email.split("@")[0]) or "quickfarm"
+        log(f"[create] 建号页（用户名={username}）")
+        result |= _fill_account_creation(browser, username, password, log=log)
+        left = _wait_leave_signup(browser, log=log)
+        result["signup_url_after"] = left
+        if "signin.aws" in left and "/signup" in left:
+            _assert_not_blocked(browser)
+            result |= {"status": "signup_stuck", "url": left}
+            return result
+    else:
+        result |= _fill_password(browser, password, password_submit, log=log)
 
     if result.get("phone_gate"):
         result |= {"status": "phone_gate", "url": browser.url()}
         return result  # K3：停手，保留会话供人工/短信平台接管
 
     # PHASE B: 同一云浏览器会话内，已登录态走 Quick 免费试用
-    trial_url = _phase_b_trial(browser, log=log)
+    trial_url = _phase_b_trial(browser, log=log, fresh_session=fresh_phase_b)
     log(f"[phase-b] 已到达 {trial_url}")
     ws = _wait_workspace(browser, log=log)
     if not ws.get("ok"):
