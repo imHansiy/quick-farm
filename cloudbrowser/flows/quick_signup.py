@@ -495,6 +495,71 @@ def _wait_workspace(browser, log=print, timeout_s: int = WORKSPACE_TIMEOUT_S) ->
             "text": _body_lower(browser)[:200]}
 
 
+def _wait_quick_provisioning(browser, log=print, timeout_s: int = 180) -> dict:
+    """设完密码后**留在同一个标签页**等 Quick 自己预配完成。
+
+    官方独立注册流程（aws.com/quick）第 7–8 步：设密码 → “Setting up” 预配（<1 分钟）
+    → Welcome 页（Download for macOS / Continue on web for now）→ 进入 Quick 工作区。
+    这一步**不需要**也不要回营销页点「免费试用」——那个入口会把会话带进 AWS 计费漏斗
+    （signup.aws.amazon.com/billing/signup/service?app=Amazon Quick）。
+    """
+    out: dict = {"provisioning": False, "welcome": False, "url": ""}
+    welcome_needles = ("welcome to aws quick", "download for macos", "continue on web",
+                       "download for windows", "get started", "let's go")
+    deadline = time.time() + timeout_s
+    last_log = 0.0
+    while time.time() < deadline:
+        try:
+            url = browser.url()
+        except Exception:
+            url = ""
+        if "quick.aws.com" in url:
+            out |= {"provisioning": True, "welcome": True, "url": url}
+            return out
+        body = _body_lower(browser)
+        if "setting up" in body or "正在设置" in body:
+            out["provisioning"] = True
+        if "continue on web" in body or "download for macos" in body \
+                or "download for windows" in body:
+            out["welcome"] = True
+            for pattern in (r"^continue on web for now$", r"^continue on web$",
+                            r"^continue$", r"^get started$", r"^let's go$"):
+                if browser.click_button(pattern, timeout_sec=3):
+                    log(f"[provision] Welcome 页点了「{pattern}」")
+                    break
+            time.sleep(3)
+            continue
+        gate = next((n for n in PHONE_GATE_NEEDLES if n in body), None)
+        if gate and not out.get("gate_seen"):
+            out["gate_seen"] = gate
+            log(f"[provision] 页面出现关键词「{gate}」——先记录，继续观察")
+        if "billing" in url or "/billing/" in url or "signup.aws.amazon.com/billing" in url:
+            out["billing_redirect"] = url
+            log(f"[provision] 被送进计费页：{url}")
+            raise SignupError("设完密码后被 AWS 送进计费页", "billing_gate")
+        if time.time() - last_log > 15:
+            last_log = time.time()
+            try:
+                btns = browser.js(
+                    "[...document.querySelectorAll('button,a[role=button]')]"
+                    ".filter((e) => e.offsetParent !== null)"
+                    ".map((e) => (e.textContent || '').trim().slice(0, 24)).slice(0, 10)")
+                fl = browser.js(
+                    "[...document.querySelectorAll('input,select')]"
+                    ".filter((e) => e.offsetParent !== null)"
+                    ".map((e) => (e.type || e.tagName) + ':'"
+                    " + (e.name || e.id || e.placeholder || '')).slice(0, 10)")
+            except Exception:
+                btns, fl = [], []
+            log(f"[provision] url={url[:90]} setting_up={out['provisioning']} "
+                f"welcome={out['welcome']}")
+            log(f"[provision]   body={body[:220]}")
+            log(f"[provision]   buttons={btns} fields={fl}")
+        time.sleep(3)
+    out["url"] = browser.url()
+    return out
+
+
 def register(browser, mail, box, *, name: str, password: str,
              password_submit: str = "close", dry_run: bool = False,
              fresh_phase_b: bool = False, log=print) -> dict:
@@ -533,6 +598,14 @@ def register(browser, mail, box, *, name: str, password: str,
             _assert_not_blocked(browser)
             result |= {"status": "signup_stuck", "url": left}
             return result
+        # ★ 官方流程：留在本页等预配 → Welcome → 进入 Quick（不要回营销页点免费试用）
+        prov = _wait_quick_provisioning(browser, log=log)
+        result |= {"provisioning": prov}
+        if prov.get("welcome") and "quick.aws.com" in (prov.get("url") or ""):
+            result |= {"status": "registered", "url": prov["url"],
+                       "via": "standalone-provisioning"}
+            return result
+        log("[provision] 本页没等进工作区，回退到营销页免费试用")
     else:
         result |= _fill_password(browser, password, password_submit, log=log)
 
