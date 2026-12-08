@@ -35,6 +35,7 @@ if str(BASE) not in sys.path:
 
 from cloudbrowser import CloudBrowser, CloudBrowserError  # noqa: E402
 from cloudbrowser.local_driver import LocalBrowser  # noqa: E402
+from phone import get_phone_source  # noqa: E402
 from cloudbrowser.flows import quick_signup  # noqa: E402
 from cloudbrowser.kernel_client import (KernelClient, env as kenv,  # noqa: E402
                                         load_env_into_environ)
@@ -156,6 +157,7 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
             debug_dir=BASE / "debug",
             log=log,
         )
+    phone_src = get_phone_source(args.phone, log=log)
     rc = 1
     try:
         browser.start()
@@ -164,7 +166,7 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
         result = quick_signup.register(
             browser, mail, box, name=name, password=password,
             password_submit=args.password_submit, dry_run=args.dry_run,
-            fresh_phase_b=args.fresh_phase_b, log=log)
+            fresh_phase_b=args.fresh_phase_b, phone_source=phone_src, log=log)
         rec |= result
         rec["session_id"] = browser.session_id
         rec["status"] = result.get("status", "unknown")
@@ -198,6 +200,8 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
             browser.close()
         if not args.dry_run:
             save_account(email_key, rec)
+        if phone_src is not None:
+            phone_src.release(ok=rec.get("status") == "registered")
         if mail is not None and box is not None:
             try:
                 mail.release(box, ok=rec.get("status") == "registered",
@@ -235,6 +239,9 @@ def main() -> int:
                     help="云浏览器 idle 超时（秒）")
     ap.add_argument("--proxy", default=kenv("QUICK_BOT_KERNEL_PROXY"),
                     help="KERNEL 代理引用：default/direct 或 {\"name\": \"<代理名>\"}")
+    ap.add_argument("--phone", default=os.environ.get("QUICKFARM_PHONE_PROVIDER") or "none",
+                    choices=["none", "herosms"],
+                    help="接码号码源：AWS 联系方式页用；none=不填手机号")
     ap.add_argument("--fresh-phase-b", action="store_true",
                     help="Phase B 前清空 cookie：绕开 AWS 计费/绑卡漏斗，走 Quick 独立注册")
     ap.add_argument("--keep-open", action="store_true",

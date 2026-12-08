@@ -166,12 +166,13 @@ def _mark_inputs(browser, *, only=None) -> list[dict]:
     """把可见输入框打上 data-qf-idx 标记并返回其属性，便于按语义填值。"""
     script = (
         "(() => { const out = [];"
-        " const list = [...document.querySelectorAll('input')].filter("
+        " const list = [...document.querySelectorAll('input,select')].filter("
         "   (e) => e.offsetParent !== null && !['hidden','checkbox','radio','submit','button']"
         "     .includes((e.type || 'text').toLowerCase()));"
         " list.forEach((e, i) => { e.setAttribute('data-qf-idx', String(i));"
-        "   out.push({idx: i, type: (e.type || 'text').toLowerCase(), name: e.name || '',"
-        "     id: e.id || '', ph: e.placeholder || '',"
+        "   out.push({idx: i, tag: e.tagName.toLowerCase(),"
+        "     type: (e.type || (e.tagName === 'SELECT' ? 'select' : 'text')).toLowerCase(),"
+        "     name: e.name || '', id: e.id || '', ph: e.placeholder || '',"
         "     aria: e.getAttribute('aria-label') || '', val: e.value || ''}); });"
         " return out; })()")
     return browser.js(script) or []
@@ -495,7 +496,42 @@ def _wait_workspace(browser, log=print, timeout_s: int = WORKSPACE_TIMEOUT_S) ->
             "text": _body_lower(browser)[:200]}
 
 
-def _wait_quick_provisioning(browser, log=print, timeout_s: int = 180) -> dict:
+def _inspect_payment(browser, log=print) -> dict:
+    """付款信息页：先看清有哪些选项（AWS 新版注册通常提供「免费计划，无需付款方式」）。"""
+    out: dict = {"url": browser.url()}
+    try:
+        out["text"] = _body_lower(browser)[:600]
+        out["buttons"] = browser.js(
+            "[...document.querySelectorAll('button,[role=button],a')]"
+            ".filter((e) => e.offsetParent !== null)"
+            ".map((e) => (e.textContent || '').trim().slice(0, 28)).filter(Boolean).slice(0, 20)")
+        out["fields"] = [f["name"] or f["ph"][:20] for f in _mark_inputs(browser)]
+        out["radios"] = browser.js(
+            "[...document.querySelectorAll('input[type=radio],label')]"
+            ".filter((e) => e.offsetParent !== null)"
+            ".map((e) => (e.textContent || e.getAttribute('aria-label') || e.value || '')"
+            ".trim().slice(0, 40)).filter(Boolean).slice(0, 12)")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[pay] 转储失败：{exc}")
+        return out
+    log(f"[pay] url={out['url'][:80]}")
+    log(f"[pay] 文本={out['text'][:240]}")
+    log(f"[pay] 按钮={out['buttons']}")
+    log(f"[pay] 字段={out['fields']} 选项={out['radios']}")
+    # 试图选「免费计划 / 无付款方式」
+    for pattern in (r"free plan", r"^free$", r"basic support", r"no payment",
+                    r"skip", r"continue without", r"not now"):
+        if browser.click_button(pattern, tag="button,a,label,input,[role=radio]",
+                                timeout_sec=2):
+            log(f"[pay] 点了「{pattern}」")
+            time.sleep(2)
+            out["clicked"] = pattern
+            break
+    return out
+
+
+def _wait_quick_provisioning(browser, phone_source=None, log=print,
+                             timeout_s: int = 240) -> dict:
     """设完密码后**留在同一个标签页**等 Quick 自己预配完成。
 
     官方独立注册流程（aws.com/quick）第 7–8 步：设密码 → “Setting up” 预配（<1 分钟）
@@ -529,6 +565,19 @@ def _wait_quick_provisioning(browser, log=print, timeout_s: int = 180) -> dict:
                     break
             time.sleep(3)
             continue
+        if "paymentinformation" in url and not out.get("payment_seen"):
+            out["payment_seen"] = True
+            out["payment"] = _inspect_payment(browser, log=log)
+            if not out["payment"].get("clicked"):
+                # 没找到「免费计划/无需付款方式」入口 → 这一关必须要卡
+                raise SignupError("付款信息页没有免费计划入口（需要绑卡）", "payment_required")
+            time.sleep(2)
+            continue
+        if "signup.aws.com/starter" in url and not out.get("contact_filled"):
+            out["contact_filled"] = True
+            out["contact"] = _fill_contact_info(browser, phone_source, log=log)
+            _maybe_sms_verify(browser, phone_source, log=log)
+            continue
         gate = next((n for n in PHONE_GATE_NEEDLES if n in body), None)
         if gate and not out.get("gate_seen"):
             out["gate_seen"] = gate
@@ -560,9 +609,179 @@ def _wait_quick_provisioning(browser, log=print, timeout_s: int = 180) -> dict:
     return out
 
 
+def _set_select(browser, idx: int, value: str) -> str | None:
+    """把 <select data-qf-idx="idx"> 选到 value（按 value 或可见文本前缀匹配）。"""
+    return browser.js(
+        "(() => { const el = document.querySelector('select[data-qf-idx=\"%d\"]');"
+        " if (!el) return null; const want = %s.toUpperCase();"
+        " const opt = [...el.options].find((o) => (o.value || '').toUpperCase() === want"
+        "   || (o.textContent || '').trim().toUpperCase().startsWith(want));"
+        " if (!opt) return null; el.value = opt.value;"
+        " el.dispatchEvent(new Event('change', {bubbles: true}));"
+        " el.dispatchEvent(new Event('input', {bubbles: true}));"
+        " return (opt.textContent || '').trim(); })()" % (idx, js_str(value)))
+
+
+def _fill_contact_info(browser, phone_source, log=print,
+                       address="1600 Amphitheatre Parkway", city="Mountain View",
+                       state="CA", postal="94043") -> dict:
+    """填 AWS 新开户的「联系人信息」页（signup.aws.com/starter#/contactinformation）。
+
+    实测字段：`address.addressLine1` + `address.phoneNumber`（国家已选 US、区号 +1）；
+    点「Enter address manually」后才展开城市/州/邮编。号码按需现买（接码窗口很短）。
+    """
+    out: dict = {}
+    for pattern in (r"^enter address manually$", r"^enter manually$"):
+        if browser.click_button(pattern, tag="button,a", timeout_sec=3):
+            log("[contact] 切到手动填地址")
+            time.sleep(1)
+            break
+
+    phone = None
+    if phone_source is not None:
+        try:
+            phone = phone_source.acquire()
+            out["phone"] = phone
+            log(f"[contact] 已取号 {phone}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[contact] 取号失败：{exc}")
+
+    values = [("addressline1", address), ("addressline2", "Apt 1"), ("address1", address),
+              ("city", city), ("postal", postal), ("zip", postal),
+              ("state", state), ("province", state)]
+    phone_digits = phone.lstrip("+").replace(" ", "") if phone else None
+
+    # 这一页是渐进展开的：第一轮只有 addressLine1/phoneNumber，点继续后才出现
+    # city/postalCode 等。所以循环「读字段 → 补空 → 提交」，直到离开该页。
+    for attempt in range(7):
+        fields = _mark_inputs(browser)
+        if not fields:
+            log("[contact] 页面已切走（无输入框），停止补填")
+            break
+        log(f"[contact] 第{attempt + 1}轮字段："
+            f"{[(f['idx'], f['name'] or f['ph'][:16], (f['val'] or '')[:12]) for f in fields]}")
+        for f in fields:
+            hint = f"{f['name']} {f['id']} {f['ph']} {f['aria']}".lower()
+            sel = f'input[data-qf-idx="{f["idx"]}"]'
+            if (f["val"] or "").strip():
+                continue
+            is_select = f.get("tag") == "select" or f.get("type") == "select"
+            if "phone" in hint and phone_digits:
+                if browser.set_input(sel, phone_digits):
+                    out["phone_filled"] = True
+                continue
+            for key, val in values:
+                if key in hint:
+                    if is_select:
+                        got = _set_select(browser, f["idx"], val)
+                        out[key] = got or f"(select 未命中 {val})"
+                    elif browser.set_input(sel, val):
+                        out[key] = val
+                    break
+        if attempt >= 1 and "contactinformation" in browser.url():
+            out["state_fix"] = _fix_state_field(browser, log=log)
+        browser.dismiss_cookie_banner()
+        clicked = browser.click_continue()
+        out["submitted"] = clicked
+        time.sleep(4)
+        url = browser.url()
+        log(f"[contact] 第{attempt + 1}轮提交={clicked} url={url[:80]}")
+        if "paymentinformation" in url:
+            log("[contact] 已到付款页，停止补填")
+            break
+        if "contactinformation" not in url and "signup.aws.com/starter" not in url:
+            break
+    out["url_after"] = browser.url()
+    out["after_fields"] = [f["name"] or f["ph"][:16] for f in _mark_inputs(browser)]
+    return out
+
+
+def _fix_state_field(browser, state_code: str = "CA", state_name: str = "California",
+                     log=print) -> dict:
+    """选中「州/省/地区」这个 Cloudscape dialog 型下拉（`button#address.state`）。
+
+    实测有效的步骤（虚拟列表，California 不在初始 DOM 里）：
+      点开 #address.state → 在筛选框里输入 California → 点/回车选中 → Escape 关掉下拉。
+    已选中就直接返回，绝不重复打开（重复打开会把 Continue 挡住，页面就不推进了）。
+    """
+    out: dict = {}
+    trigger_js = ('(() => { const b = document.querySelector(\'[id="address.state"]\');'
+                  " return b ? (b.textContent || '').trim().slice(0, 24) : null; })()")
+
+    def trigger_text():
+        try:
+            return browser.js(trigger_js)
+        except Exception:
+            return None
+
+    def picked_ok() -> bool:
+        cur = trigger_text()
+        return bool(cur and re.search(rf"{state_code}\b|{state_name}", str(cur), re.I))
+
+    if picked_ok():
+        out["already"] = trigger_text()
+        return out
+
+    for attempt in range(1, 4):
+        try:
+            if browser.js('!!document.querySelector(\'[id="address.state"]\')'):
+                browser.click('[id="address.state"]', timeout_sec=8)
+                time.sleep(1.2)
+            for ph in ("filter state", "filter", "search"):
+                if browser.click(f'input[placeholder*="{ph}" i]', timeout_sec=2):
+                    break
+            browser.press("Control+a")
+            browser.type_text(state_name[:8])
+            time.sleep(1.2)
+            hit = browser.click_button(rf"^{state_name}$|^{state_code}$",
+                                       tag="div[role=option], [role=option], li",
+                                       timeout_sec=3)
+            if not hit:
+                browser.press("ArrowDown")
+                time.sleep(0.3)
+                browser.press("Enter")
+            time.sleep(1.0)
+            browser.press("Escape")          # 关掉下拉，别挡着 Continue
+            time.sleep(0.8)
+            out[f"try{attempt}"] = trigger_text()
+            log(f"[state] 第{attempt}次选州 → {out[f'try{attempt}']!r}")
+            if picked_ok():
+                out["picked"] = out[f"try{attempt}"]
+                break
+        except Exception as exc:  # noqa: BLE001
+            log(f"[state] 第{attempt}次失败：{exc}")
+    return out
+
+
+def _maybe_sms_verify(browser, phone_source, log=print, timeout_s: int = 120) -> bool:
+    """联系人提交后若要求短信验证码，就从接码平台取码填进去。"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        body = _body_lower(browser)
+        code_sel = browser.first_visible(
+            ['input[placeholder*="code" i]', 'input[name*="code" i]',
+             'input[autocomplete="one-time-code"]'])
+        needs_sms = code_sel and any(
+            n in body for n in ("code we sent", "verification code", "sent to your phone",
+                                "check your phone", "text message"))
+        if needs_sms and phone_source is not None:
+            log("[sms] 页面要短信验证码，开始轮询接码平台")
+            code = phone_source.wait_code(timeout=180)
+            if not code:
+                raise SignupError("接码超时（短信验证码未到）", "sms_timeout")
+            browser.set_input(code_sel, code)
+            browser.click_continue()
+            time.sleep(3)
+            return True
+        if any(n in body for n in PHONE_GATE_NEEDLES) and not code_sel:
+            log(f"[sms] 页面提示可能需要手机号：{body[:160]}")
+        time.sleep(3)
+    return False
+
+
 def register(browser, mail, box, *, name: str, password: str,
              password_submit: str = "close", dry_run: bool = False,
-             fresh_phase_b: bool = False, log=print) -> dict:
+             fresh_phase_b: bool = False, phone_source=None, log=print) -> dict:
     """跑一遍注册。返回 dict（status/url/account_id/phone_gate/...）。
 
     dry_run=True 时只走到「邮箱输入框出现」就停，用于验证云浏览器链路，
@@ -599,7 +818,7 @@ def register(browser, mail, box, *, name: str, password: str,
             result |= {"status": "signup_stuck", "url": left}
             return result
         # ★ 官方流程：留在本页等预配 → Welcome → 进入 Quick（不要回营销页点免费试用）
-        prov = _wait_quick_provisioning(browser, log=log)
+        prov = _wait_quick_provisioning(browser, phone_source, log=log)
         result |= {"provisioning": prov}
         if prov.get("welcome") and "quick.aws.com" in (prov.get("url") or ""):
             result |= {"status": "registered", "url": prov["url"],
