@@ -115,6 +115,10 @@ def run_one(target: str | None, args: argparse.Namespace) -> int:
             box = mail.acquire()
         dp.assert_usable_domain(box.email)
     log(f"[mail] provider={mail.name} box={box.email if box else '-'}")
+    if mail.name == "outlook":
+        log("[warn] Outlook 池的 /api/external/emails 只给 255 字符 body_preview，"
+            "AWS 的验证码在正文靠后位置 → 会稳定 otp_timeout。"
+            "详见 docs/OUTLOOK-PREVIEW-LIMIT.md；建议改用 --provider cftemp。")
 
     name = args.name or gen_name()
     password = gen_password()
