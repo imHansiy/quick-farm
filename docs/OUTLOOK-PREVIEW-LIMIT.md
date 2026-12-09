@@ -92,3 +92,29 @@ GET /api/email/<email_addr>/<message_id>      ← 返回 body / body_type / atta
 - 4 个被拖累的 outlook 号（id 2/4/5/6）已 `reset-failed` 回池，池恢复 **102 可领 / 0 失败**。
 - `register.py --provider outlook` 目前**不适合实际使用**（会稳定 otp_timeout），
   默认应走 `--provider cftemp`。
+
+---
+
+## 追加验证（2026-12-09，换用一把新 API Key 复测）
+
+拿一把新的 `oep_...` key 重新探了一遍，**结论不变**：
+
+| 尝试 | 结果 |
+| :--- | :--- |
+| `/api/external/emails`（新 key） | 200，仍然只有 255 字符 `body_preview` |
+| `/api/email/<email>/<id>`（详情，header key） | **401 请先登录** |
+| `/api/email/<email>/<id>?api_key=...`（query 形式 key） | **401 请先登录** |
+| `/api/emails/<email>`（内部列表，路径式） | **401 请先登录** |
+| `/api/emails/retain-bodies`（正文缓存） | 400 **CSRF 校验失败**（此部署开了 CSRF 保护） |
+| `/api/settings` | **401 请先登录** |
+
+即：**API Key（无论新旧、不论 readonly/readwrite）都拿不到正文**。
+文档也写明两级权限都只包含"查询邮件列表"，`body_preview` 是它唯一给出的正文形式。
+
+### 唯一入口：Web 登录后的 Session
+
+- 登录页 `https://outlookemailplus-outlook-email.ms.fun/login` **只要一个密码**（单个 `#password` 字段，无用户名）
+- `POST /login` 换到 Session Cookie 后，`GET /api/email/<email>/<message_id>` 会返回 `body`（全文）
+- 同理可用：`retain-bodies` 补正文缓存、`batch-update-forwarding` 把池内邮件转发到自有邮箱
+
+所以修 Outlook 通道所需的唯一外部条件就是**该实例的 Web 登录密码**。
